@@ -1,0 +1,44 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git python3-pip python3-venv \
+            autoconf automake libtool pkg-config \
+            cmake ninja-build \
+            libssl-dev zlib1g-dev libncurses5-dev libgdbm-dev \
+            libnss3-dev libreadline-dev libffi-dev libsqlite3-dev \
+            libbz2-dev liblzma-dev \
+            openjdk-17-jdk unzip
+
+      - name: Install buildozer
+        run: pip install buildozer==1.5.0 cython==0.29.37
+
+      - name: Build APK
+        run: |
+          echo y | buildozer android debug
+        env:
+          CI: true
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pzem-apk
+          path: bin/*.apk
