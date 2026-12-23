@@ -42,7 +42,10 @@ jobs:
           java -version
           yes | "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" --licenses
           yes | "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" "build-tools;34.0.0" "platforms;android-33" "platform-tools"
-          ln -sf "$SDK/build-tools/34.0.0" "$SDK/build-tools/38.0.0rc2" || true
+          # Добавляем aidl в PATH
+          echo "$SDK/build-tools/34.0.0" >> $GITHUB_PATH
+          ln -sf "$SDK/build-tools/34.0.0/aidl" /usr/local/bin/aidl
+          which aidl && aidl --version
       - name: Install buildozer
         run: pip install buildozer==1.5.0 cython==0.29.37
       - name: Sanity-check
