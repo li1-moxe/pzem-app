@@ -9,7 +9,7 @@ source.include_exts = py,png,jpg,kv,atlas
 
 version = 0.1
 
-requirements = python3==3.11.10,kivy,bleak,pyjnius
+requirements = python3,kivy,bleak,pyjnius
 
 orientation = portrait
 osx.python_version = 3
@@ -27,4 +27,5 @@ android.sdk_build_tools = 34.0.0
 [buildozer]
 
 log_level = 2
-warn_on_root = 1
+warn_on_root = 1p4a.branch = release-2024.01.07
+p4a.branch = release-2024.01.07
