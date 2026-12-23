@@ -20,7 +20,7 @@ fullscreen = 0
 
 android.permissions = BLUETOOTH,BLUETOOTH_ADMIN,BLUETOOTH_SCAN,BLUETOOTH_CONNECT,ACCESS_FINE_LOCATION,WRITE_EXTERNAL_STORAGE,READ_EXTERNAL_STORAGE
 android.api = 33
-android.minapi = 26
+android.minapi = 24
 android.ndk_api = 24
 android.archs = arm64-v8a,armeabi-v7a
 android.sdk_build_tools = 34.0.0
