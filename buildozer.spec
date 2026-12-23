@@ -9,7 +9,7 @@ source.include_exts = py,png,jpg,kv,atlas
 
 version = 0.1
 
-requirements = python3,kivy,bleak,pyjnius
+requirements = python3==3.11.10,kivy,bleak,pyjnius
 
 orientation = portrait
 osx.python_version = 3
