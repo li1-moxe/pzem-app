@@ -1,6 +1,0 @@
-#!/home/patric/Python-3.15.2/Programs/esp-32/dАндроид-клиент/kivy_env_312/bin/python3.12
-import sys
-from fontTools.ttx import main
-if __name__ == '__main__':
-    sys.argv[0] = sys.argv[0].removesuffix('.exe')
-    sys.exit(main())
