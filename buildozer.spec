@@ -10,7 +10,7 @@ source.include_exts = py,png,jpg,kv,atlas
 version = 0.1
 
 requirements = python3,kivy,bleak,pyjnius
-p4a.branch = release-2023.07.07
+p4a.branch = v2024.01.21
 
 orientation = portrait
 osx.python_version = 3
