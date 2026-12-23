@@ -26,7 +26,21 @@ jobs:
             libssl-dev zlib1g-dev libncurses5-dev libgdbm-dev \
             libnss3-dev libreadline-dev libffi-dev libsqlite3-dev \
             libbz2-dev liblzma-dev \
-            openjdk-17-jdk unzip
+            openjdk-17-jdk unzip wget
+
+      - name: Pre-install Android SDK and accept licenses
+        run: |
+          SDK=/home/runner/.buildozer/android/platform/android-sdk
+          mkdir -p $SDK
+          cd $SDK
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q commandlinetools-linux-11076708_latest.zip
+          mkdir -p cmdline-tools/latest
+          mv cmdline-tools/bin cmdline-tools/lib cmdline-tools/NOTICE.txt cmdline-tools/source.properties cmdline-tools/latest/
+          mkdir -p tools/bin
+          ln -sf $SDK/cmdline-tools/latest/bin/sdkmanager $SDK/tools/bin/sdkmanager
+          yes | $SDK/tools/bin/sdkmanager --sdk_root=$SDK --licenses
+          yes | $SDK/tools/bin/sdkmanager --sdk_root=$SDK "build-tools;34.0.0" "platforms;android-33" "platform-tools"
 
       - name: Install buildozer
         run: pip install buildozer==1.5.0 cython==0.29.37
