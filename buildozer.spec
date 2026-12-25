@@ -28,5 +28,6 @@ android.sdk_build_tools = 34.0.0
 [buildozer]
 
 log_level = 2
-warn_on_root = 1p4a.branch = release-2024.01.07
+warn_on_root = 1
+p4a.branch = release-2024.01.07
 source.exclude_dirs = kivy_env_312, .buildozer, .git, .github
