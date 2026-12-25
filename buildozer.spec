@@ -10,7 +10,7 @@ source.include_exts = py,png,jpg,kv,atlas
 version = 0.1
 
 requirements = python3,kivy,bleak,pyjnius,typing_extensions,async-timeout,android
-android.add_src = java
+android.add_jars = bleak_ble.jar
 p4a.branch = v2024.01.21
 
 orientation = portrait
