@@ -1,6 +1,5 @@
 package com.github.hbldh.bleak;
 
-import android.bluetooth.BluetoothDevice;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanResult;
 import android.util.Log;
@@ -28,7 +27,7 @@ public class PythonScanCallback extends PythonJavaClass {
         Log.d(TAG, "onScanFailed: " + errorCode);
     }
 
-    @java_method("(Landroid/bluetooth/le/ScanResult;)V")
+    @java_method("(ILandroid/bluetooth/le/ScanResult;)V")
     public void onScanResult(int callbackType, ScanResult result) {
         if (python_callback != null) {
             try {
