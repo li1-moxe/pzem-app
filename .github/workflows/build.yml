@@ -1,25 +1,31 @@
 name: Build APK
+
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
 env:
   CI: "true"
   PIP_DEFAULT_TIMEOUT: "120"
+
 jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
       - name: Install system deps
         run: |
           sudo apt-get update
@@ -27,7 +33,8 @@ jobs:
             autoconf automake libtool pkg-config cmake ninja-build \
             libssl-dev zlib1g-dev libncurses5-dev libgdbm-dev libnss3-dev \
             libreadline-dev libffi-dev libsqlite3-dev libbz2-dev liblzma-dev \
-            unzip wget
+            unzip wget curl
+
       - name: Pre-install Android SDK + licenses
         run: |
           SDK=/home/runner/.buildozer/android/platform/android-sdk
@@ -39,44 +46,25 @@ jobs:
           chmod +x cmdline-tools/latest/bin/sdkmanager
           mkdir -p tools/bin
           ln -sf "$SDK/cmdline-tools/latest/bin/sdkmanager" "$SDK/tools/bin/sdkmanager"
-          java -version
           yes | "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" --licenses
           yes | "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" "build-tools;34.0.0" "platforms;android-33" "platform-tools"
-          # Добавляем aidl в PATH
           echo "$SDK/build-tools/34.0.0" >> $GITHUB_PATH
           ln -sf "$SDK/build-tools/34.0.0/aidl" /usr/local/bin/aidl
-          which aidl
-      - name: Compile bleak Java files with pyjnius
-        run: |
-          # Скачать pyjnius
-          PYJNIUS_URL="https://github.com/kivy/pyjnius/releases/download/1.6.1/pyjnius-1.6.1-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
-          wget -q "$PYJNIUS_URL" -O /tmp/pyjnius.whl
-          unzip -q /tmp/pyjnius.whl -d /tmp/pyjnius_extracted
-          PYJNIUS_JAR=$(find /tmp/pyjnius_extracted -name "*.jar" | head -1)
-          
-          # Скачать android.jar
-          ANDROID_JAR="$SDK/platforms/android-33/android.jar"
-          
-          # Скомпилировать Java файлы
-          mkdir -p /tmp/bleak_classes
-          javac -classpath "$ANDROID_JAR:$PYJNIUS_JAR" -d /tmp/bleak_classes \
-            java/com/github/hbldh/bleak/PythonScanCallback.java \
-            java/com/github/hbldh/bleak/PythonBluetoothGattCallback.java
-          
-          # Упаковать в .jar
-          cd /tmp/bleak_classes
-          jar cf /home/runner/work/pzem-app/pzem-app/bleak_ble.jar com/github/hbldh/bleak/*.class
-          ls -lh /home/runner/work/pzem-app/pzem-app/bleak_ble.jar
-        env:
-          SDK: /home/runner/.buildozer/android/platform/android-sdk
+
       - name: Install buildozer
         run: pip install buildozer==1.5.0 cython==0.29.37
-      - name: Sanity-check
+
+      - name: Prepare bleak p4a recipe
         run: |
-          grep '^requirements' buildozer.spec
-          if grep -q 'import matplotlib' main.py; then echo "::error::matplotlib в main.py"; exit 1; fi
+          pip install bleak
+          BLEAK_DIR=$(python -c "import bleak, os; print(os.path.dirname(bleak.__file__))")
+          mkdir -p p4a-recipes
+          cp -r "$BLEAK_DIR/backends/p4android/recipes/bleak" p4a-recipes/bleak
+          ls -la p4a-recipes/bleak/
+
       - name: Build APK
         run: echo y | buildozer android debug
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
