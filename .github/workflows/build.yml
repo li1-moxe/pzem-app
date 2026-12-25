@@ -41,11 +41,8 @@ jobs:
           mkdir -p packages
           mv bin/*.apk packages/PZEM-Monitor-0.3.apk
           bash scripts/verify-apk.sh packages/PZEM-Monitor-0.3.apk
-          APP_PACKAGE_DOMAIN=org.patric.preview APP_TITLE="PZEM Test" bash scripts/build-apk.sh
-          mv bin/*.apk packages/PZEM-Test-0.3.apk
-          bash scripts/verify-apk.sh packages/PZEM-Test-0.3.apk
       - uses: actions/upload-artifact@v4
         with:
           name: pzem-apk
-          path: packages/*.apk
+          path: packages/PZEM-Monitor-0.3.apk
           if-no-files-found: error

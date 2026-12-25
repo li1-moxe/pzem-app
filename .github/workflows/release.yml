@@ -1,4 +1,4 @@
-name: Attach verified APKs to a draft
+name: Attach verified PZEM Monitor APK to a draft
 on:
   workflow_dispatch:
     inputs:
@@ -34,15 +34,13 @@ jobs:
           if [[ "$source" != "$target" ]]; then
             gh api "repos/$GH_REPO/compare/$source...$target" | jq -e '.status == "ahead" and all(.files[]; .filename == "README.md" and .status == "modified")'
           fi
-      - name: Transfer the two tested packages within GitHub
+      - name: Attach PZEM Monitor and its checksum
         shell: bash
         run: |
           set -euo pipefail
           gh run download "$RUN_ID" -n pzem-apk -D packages
           cd packages
-          files=("PZEM-Monitor-${TAG#v}.apk" "PZEM-Test-${TAG#v}.apk")
-          for apk in "${files[@]}"; do
-            [[ -f "$apk" && ! -L "$apk" ]]
-          done
-          sha256sum "${files[@]}" > SHA256SUMS
-          gh release upload "$TAG" "${files[@]}" SHA256SUMS
+          apk="PZEM-Monitor-${TAG#v}.apk"
+          [[ -f "$apk" && ! -L "$apk" ]]
+          sha256sum "$apk" > SHA256SUMS
+          gh release upload "$TAG" "$apk" SHA256SUMS
