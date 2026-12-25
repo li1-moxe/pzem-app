@@ -46,6 +46,29 @@ jobs:
           echo "$SDK/build-tools/34.0.0" >> $GITHUB_PATH
           ln -sf "$SDK/build-tools/34.0.0/aidl" /usr/local/bin/aidl
           which aidl
+      - name: Compile bleak Java files with pyjnius
+        run: |
+          # Скачать pyjnius
+          PYJNIUS_URL="https://github.com/kivy/pyjnius/releases/download/1.6.1/pyjnius-1.6.1-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+          wget -q "$PYJNIUS_URL" -O /tmp/pyjnius.whl
+          unzip -q /tmp/pyjnius.whl -d /tmp/pyjnius_extracted
+          PYJNIUS_JAR=$(find /tmp/pyjnius_extracted -name "*.jar" | head -1)
+          
+          # Скачать android.jar
+          ANDROID_JAR="$SDK/platforms/android-33/android.jar"
+          
+          # Скомпилировать Java файлы
+          mkdir -p /tmp/bleak_classes
+          javac -classpath "$ANDROID_JAR:$PYJNIUS_JAR" -d /tmp/bleak_classes \
+            java/com/github/hbldh/bleak/PythonScanCallback.java \
+            java/com/github/hbldh/bleak/PythonBluetoothGattCallback.java
+          
+          # Упаковать в .jar
+          cd /tmp/bleak_classes
+          jar cf /home/runner/work/pzem-app/pzem-app/bleak_ble.jar com/github/hbldh/bleak/*.class
+          ls -lh /home/runner/work/pzem-app/pzem-app/bleak_ble.jar
+        env:
+          SDK: /home/runner/.buildozer/android/platform/android-sdk
       - name: Install buildozer
         run: pip install buildozer==1.5.0 cython==0.29.37
       - name: Sanity-check
