@@ -1,0 +1,7 @@
+buildozer==1.5.0
+Cython==0.29.37
+setuptools==69.5.1
+virtualenv==20.28.0
+sh==1.14.3
+packaging==24.2
+wheel==0.45.1

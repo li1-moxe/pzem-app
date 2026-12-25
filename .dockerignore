@@ -1,0 +1,9 @@
+.git
+.buildozer
+.venv
+venv
+kivy_env_312
+bin
+__pycache__
+*.db
+*.apk

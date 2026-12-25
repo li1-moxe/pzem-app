@@ -3,3 +3,8 @@ kivy_env_312/
 bin/
 __pycache__/
 *.pyc
+
+.venv/
+venv/
+*.db
+*.apk
