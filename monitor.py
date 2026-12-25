@@ -1,17 +1,18 @@
-"""BLE protocol and local history. This module is independent of Kivy."""
+"""PZEM BLE protocol, measurement history and connection lifecycle."""
 import asyncio
 import logging
 import math
 import sqlite3
+import time
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime
+from typing import Optional
 
 DEVICE_NAME = "ESP32-PZEM"
-# The original firmware uses 0002. Standard Nordic UART TX is 0003.
-NOTIFY_UUIDS = (
-    "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
-    "6e400003-b5a3-f393-e0a9-e50e24dcca9e",
-)
+SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+TX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+RX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
 
 def permissions_for(sdk):
@@ -20,26 +21,43 @@ def permissions_for(sdk):
     return ["android.permission.ACCESS_FINE_LOCATION"]
 
 
-def parse_readings(data):
-    """The ESP sends one CSV row per notification, optionally newline-separated."""
+@dataclass(frozen=True)
+class Reading:
+    timestamp: float
+    voltage: Optional[float]
+    current: Optional[float]
+    power: Optional[float]
+    temperature: Optional[float]
+    energy: Optional[float]
+    legacy: bool = False
+
+
+def parse_readings(data, received=None):
+    """Match include/telemetry.h. Never strip binary whitespace or split binary bytes."""
+    received = time.time() if received is None else received
+    if data.startswith(b"P3"):
+        if len(data) != 20:
+            return
+
+        def field(start, size, scale):
+            raw = int.from_bytes(data[start:start + size], "little")
+            return None if raw == (1 << (8 * size)) - 1 else raw / scale
+
+        age = int.from_bytes(data[2:6], "little") / 1000
+        temp = int.from_bytes(data[14:16], "little", signed=True)
+        yield Reading(received - age, field(6, 2, 100), field(8, 3, 1000),
+                      field(11, 3, 10), None if temp == -32768 else temp / 10,
+                      field(16, 4, 1000))
+        return
+
+    # Original ESP32 sketch: V, A, °C, uptime (seconds). No W or kWh.
     for line in data.splitlines():
-        fields = line.strip().split(b",")
-        if len(fields) < 4:
-            continue
         try:
-            values = tuple(float(part) for part in fields[:4])
+            v, i, t, uptime = map(float, line.strip().split(b","))
         except ValueError:
             continue
-        if all(map(math.isfinite, values)):
-            yield values
-
-
-def notify_characteristic(services):
-    for uuid in NOTIFY_UUIDS:
-        characteristic = services.get_characteristic(uuid)
-        if characteristic and "notify" in characteristic.properties:
-            return characteristic
-    raise RuntimeError("У ESP32 нет характеристики UART с уведомлениями")
+        if all(map(math.isfinite, (v, i, t, uptime))) and uptime >= 0 and uptime.is_integer():
+            yield Reading(received, v, i, None, t if t != -127 else None, None, True)
 
 
 class History:
@@ -47,62 +65,169 @@ class History:
         self.path = path
 
     def load(self):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS readings
                           (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT,
-                           voltage REAL, current REAL, power REAL, energy REAL)""")
-            rows = db.execute(
-                "SELECT voltage FROM readings ORDER BY id DESC LIMIT 60"
-            ).fetchall()
-        return [row[0] for row in reversed(rows)]
+                           voltage REAL, current REAL, power REAL, energy REAL,
+                           temperature REAL, protocol INTEGER)""")
+            columns = {r[1] for r in db.execute("PRAGMA table_info(readings)")}
+            if "temperature" not in columns:
+                db.execute("ALTER TABLE readings ADD COLUMN temperature REAL")
+            if "protocol" not in columns:
+                db.execute("ALTER TABLE readings ADD COLUMN protocol INTEGER")
+            rows = db.execute("""SELECT timestamp,voltage,current,power,temperature,energy,protocol
+                                 FROM readings ORDER BY id DESC LIMIT 60""").fetchall()
+        history = []
+        for stamp, v, i, p, t, e, protocol in reversed(rows):
+            try:
+                at = datetime.fromisoformat(stamp).timestamp()
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+            # 0.2 incorrectly stored temperature and uptime as power and energy.
+            history.append(Reading(at, v, i, p if protocol == 3 else None, t,
+                                   e if protocol == 3 else None, protocol != 3))
+        return history
 
-    def save(self, values):
+    def save(self, row):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute(
-                "INSERT INTO readings (timestamp,voltage,current,power,energy) VALUES (?,?,?,?,?)",
-                (datetime.now().isoformat(), *values),
+                """INSERT INTO readings
+                   (timestamp,voltage,current,power,temperature,energy,protocol)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (datetime.fromtimestamp(row.timestamp).isoformat(), row.voltage,
+                 row.current, row.power, row.temperature, row.energy, 1 if row.legacy else 3),
             )
 
 
-async def receive(client, on_reading, status):
-    # Bleak dispatches notifications on the asyncio loop. Never block that loop
-    # waiting for a notification, and discard this queue on reconnect.
+class Relay:
+    """One instance per connection. Never replay a command after reconnect."""
+    def __init__(self, client, rx, update):
+        self.client = client
+        self.rx = rx
+        self.update = update
+        self.active = True
+        self.busy = False
+        self.answer = asyncio.Event()
+        self.state = None
+        self.task = None
+
+    def close(self):
+        self.active = False
+        if self.task and not self.task.done():
+            self.task.cancel()
+
+    def report(self, packet):
+        if self.active:
+            self.state = packet == b"RELAY:ON"
+            self.answer.set()
+            if not self.busy:
+                self.update(self, self.description())
+
+    def description(self):
+        return "Реле включено" if self.state else "Реле выключено"
+
+    async def write(self, data):
+        timeout = 35 if data == b"STATUS" and self.state is None else 4
+        await asyncio.wait_for(self.client.write_gatt_char(self.rx, data, response=True), timeout)
+
+    def request(self, energized=None):
+        """None reads state. Only a confirmed user action passes a boolean."""
+        if not self.active or self.busy or not self.client.is_connected:
+            return
+        if energized is True and self.state is not False:
+            return
+        self.busy = True
+        self.update(self, "Запрос состояния…" if energized is None else "Отправка команды…")
+        self.task = asyncio.create_task(self._request(energized))
+
+    async def _request(self, energized):
+        try:
+            if energized is not None:
+                await self.write(b"RELAY_ON" if energized else b"RELAY_OFF")
+            self.answer.clear()
+            await self.write(b"STATUS")
+            await asyncio.wait_for(self.answer.wait(), 4)
+            message = self.description()
+            if energized is not None and self.state != energized:
+                message = "Не выполнено • " + message.lower()
+        except asyncio.TimeoutError:
+            self.state = None
+            message = "Нет подтверждения от ESP"
+        except Exception:
+            self.state = None
+            logging.exception("Relay request failed")
+            message = "Ошибка связи с реле"
+        finally:
+            self.busy = False
+        if self.active:
+            self.update(self, message)
+
+
+async def receive(client, on_reading, status, relay_update):
     packets = asyncio.Queue()
+    relay = None
+
+    def notification(_, data):
+        packet = bytes(data)
+        if packet in (b"RELAY:ON", b"RELAY:OFF"):
+            if relay:
+                relay.report(packet)
+        else:
+            packets.put_nowait((packet, time.time()))
+
     try:
         await asyncio.wait_for(client.connect(), timeout=25)
-        characteristic = notify_characteristic(client.services)
-        await asyncio.wait_for(
-            client.start_notify(characteristic, lambda _, data: packets.put_nowait(bytes(data))),
-            timeout=10,
-        )
+        service = client.services.get_service(SERVICE_UUID)
+        tx = service.get_characteristic(TX_UUID) if service else None
+        rx = service.get_characteristic(RX_UUID) if service else None
+        if not tx or "notify" not in tx.properties:
+            if not rx or "notify" not in rx.properties:
+                raise RuntimeError("У ESP32 нет уведомлений PZEM")
+            tx, rx = rx, None  # Standard UART devices are read-only here.
+        await asyncio.wait_for(client.start_notify(tx, notification), timeout=40)
         status("Подключено • ожидание данных")
+        if rx and "write" in rx.properties:
+            relay = Relay(client, rx, relay_update)
+            relay.request()
+        else:
+            relay_update(None, "Реле недоступно")
+        last_check = time.monotonic()
         while client.is_connected:
+            # Original firmware only reports changes of the physical button on STATUS.
+            if relay and not relay.busy and time.monotonic() - last_check >= 12:
+                last_check = time.monotonic()
+                relay.request()
             try:
-                packet = await asyncio.wait_for(packets.get(), timeout=1)
+                packet, received = await asyncio.wait_for(packets.get(), timeout=1)
             except asyncio.TimeoutError:
                 continue
-            rows = list(parse_readings(packet))
+            rows = list(parse_readings(packet, received))
             if not rows:
                 status("Неверный формат данных ESP32")
             for row in rows:
                 await on_reading(row)
     finally:
+        if relay:
+            relay.close()
+        relay_update(None, "Нет связи с реле")
+        if relay and relay.task:
+            await asyncio.gather(relay.task, return_exceptions=True)
         try:
             await asyncio.wait_for(client.disconnect(), timeout=5)
         except Exception:
             logging.exception("BLE disconnect failed")
 
 
-async def monitor(find_device, client_factory, history, display, status):
-    async def on_reading(values):
+async def monitor(find_device, client_factory, history, display, status, relay_update):
+    async def on_reading(row):
         try:
-            await asyncio.to_thread(history.save, values)
+            await asyncio.to_thread(history.save, row)
         except sqlite3.Error:
             logging.exception("Cannot save reading")
             status("Подключено • ошибка записи в БД")
         else:
-            status("Подключено")
-        display(values)
+            status("Прошивка 0.3 нужна для Вт и кВт·ч" if row.legacy else "Подключено")
+        display(row)
 
     while True:
         try:
@@ -112,7 +237,7 @@ async def monitor(find_device, client_factory, history, display, status):
                 status("ESP32 не найден • повтор через 5 с")
             else:
                 status("Подключение к ESP32-PZEM…")
-                await receive(client_factory(device), on_reading, status)
+                await receive(client_factory(device), on_reading, status, relay_update)
                 status("Связь потеряна • повтор через 5 с")
         except asyncio.TimeoutError:
             status("ESP32 не отвечает • повтор через 5 с")

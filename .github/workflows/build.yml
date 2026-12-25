@@ -14,16 +14,16 @@ jobs:
     env:
       PIP_DEFAULT_TIMEOUT: "120"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install system dependencies
         run: sudo bash scripts/install-deps.sh
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.10'
       - name: Test protocol and storage
@@ -38,9 +38,14 @@ jobs:
         run: |
           source .venv/bin/activate
           bash scripts/build-apk.sh
-          bash scripts/verify-apk.sh bin/*.apk
+          mkdir -p packages
+          mv bin/*.apk packages/PZEM-Monitor-0.3.apk
+          bash scripts/verify-apk.sh packages/PZEM-Monitor-0.3.apk
+          APP_PACKAGE_DOMAIN=org.patric.preview APP_TITLE="PZEM Test" bash scripts/build-apk.sh
+          mv bin/*.apk packages/PZEM-Test-0.3.apk
+          bash scripts/verify-apk.sh packages/PZEM-Test-0.3.apk
       - uses: actions/upload-artifact@v4
         with:
           name: pzem-apk
-          path: bin/*.apk
+          path: packages/*.apk
           if-no-files-found: error

@@ -30,7 +30,7 @@ class ScanCallback(PythonJavaClass):
     def onScanResult(self, result):
         record = result.getScanRecord()
         device = result.getDevice()
-        if self.name in ((record and record.getDeviceName()) or device.getName() or ""):
+        if self.name == ((record and record.getDeviceName()) or device.getName() or ""):
             self.loop.call_soon_threadsafe(self.finish, device.getAddress())
 
 
