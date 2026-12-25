@@ -1,0 +1,48 @@
+name: Attach verified APKs to a draft
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Build APK run on main
+        required: true
+      tag:
+        description: Existing draft release tag (vX.Y)
+        required: true
+permissions:
+  actions: read
+  contents: write
+jobs:
+  attach:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ inputs.run_id }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check build and release sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$TAG" =~ ^v[0-9]+\.[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > run.json
+          jq -e --arg repo "$GH_REPO" '.path == ".github/workflows/build.yml" and .head_branch == "main" and .head_repository.full_name == $repo and .conclusion == "success"' run.json
+          source=$(jq -r .head_sha run.json)
+          target=$(gh release view "$TAG" --json isDraft,targetCommitish --jq 'select(.isDraft) | .targetCommitish')
+          [[ "$target" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$source" != "$target" ]]; then
+            gh api "repos/$GH_REPO/compare/$source...$target" | jq -e '.status == "ahead" and all(.files[]; .filename == "README.md" and .status == "modified")'
+          fi
+      - name: Transfer the two tested packages within GitHub
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" -n pzem-apk -D packages
+          cd packages
+          files=("PZEM-Monitor-${TAG#v}.apk" "PZEM-Test-${TAG#v}.apk")
+          for apk in "${files[@]}"; do
+            [[ -f "$apk" && ! -L "$apk" ]]
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release upload "$TAG" "${files[@]}" SHA256SUMS
