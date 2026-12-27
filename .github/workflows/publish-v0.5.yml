@@ -1,0 +1,61 @@
+name: Publish verified v0.5
+on:
+  push:
+    branches: [publish-v0.5]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'li1-moxe/pzem-app' && github.ref == 'refs/heads/publish-v0.5'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: b06dd2b250a7d9ab9b88590c6e5d8db23f672260
+          persist-credentials: false
+      - name: Verify the exact successful build and prepare release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: li1-moxe/pzem-app
+          SOURCE: b06dd2b250a7d9ab9b88590c6e5d8db23f672260
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          gh api "repos/$GH_REPO/actions/runs/52160459874" > "$RUNNER_TEMP/run.json"
+          jq -e --arg sha "$SOURCE" --arg repo "$GH_REPO" '.conclusion == "success" and .head_repository.full_name == $repo and .head_sha == $sha and .head_branch == "pzem-0.5" and .path == ".github/workflows/build.yml"' "$RUNNER_TEMP/run.json"
+          mkdir -p "$RUNNER_TEMP/v05"
+          git archive --format=zip --prefix=PZEM-0.5/ -o "$RUNNER_TEMP/v05/PZEM-0.5-source.zip" HEAD
+          cd "$RUNNER_TEMP/v05"
+          gh api "repos/$GH_REPO/actions/artifacts/17996961162/zip" > ../build.zip
+          echo "e5498a8522e3206134b673d14dd373d2ce19d5d722e097da701130ba612c9922  ../build.zip" | sha256sum -c -
+          unzip -Z1 ../build.zip
+          unzip -p ../build.zip 'PZEM-Monitor-0.5.apk' > PZEM-Monitor-0.5.apk
+          test -s PZEM-Monitor-0.5.apk
+          unzip -tq PZEM-Monitor-0.5.apk
+          unzip -tq PZEM-0.5-source.zip
+          sha256sum PZEM-Monitor-0.5.apk PZEM-0.5-source.zip > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Publish v0.5 as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: li1-moxe/pzem-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/v05"
+          cat > ../notes.md <<'END_NOTES'
+          Скачайте **PZEM-Monitor-0.5.apk** и установите [прошивку ESP32-S3 версии 0.5](https://github.com/li1-moxe/esp32-pzem-monitor/releases/tag/v0.5). Для восстановления истории нужны обе части версии 0.5.
+          
+          - Кнопка «Вольты» или «Амперы» переключает показание, верхний график и настройку порога. Нижний график показывает температуру.
+          - Над графиками видны максимум, среднее и минимум за последние шесть минут. Пропущенные измерения в расчёт не входят.
+          - После возвращения в приложение телефон получает с работающей платы последние 64 замера. Повторная синхронизация не создаёт дубликатов. После перезапуска ESP32 её буфер очищается.
+          - Оба порога сохраняются на ESP32 и действуют без телефона. После срабатывания требуется ручное включение.
+          
+          **Важно.** В сравнении с 0.3 изменена полярность управления реле. Перед использованием проверьте команды и состояние при старте на низковольтном стенде с отсоединёнными сетью и нагрузкой. BLE работает без сопряжения. Другие BLE-клиенты поблизости могут управлять реле и менять пороги. Программный контроль не заменяет аппаратную защиту.
+          
+          Это отладочная сборка. Если подпись отличается от установленного APK, обновление поверх него может быть недоступно. Удаление приложения стирает его локальную историю. Выполнены программные проверки и симуляция, на физическом устройстве версия не проверялась.
+          END_NOTES
+          gh release create v0.5 --target b06dd2b250a7d9ab9b88590c6e5d8db23f672260 --latest --title 'PZEM Monitor 0.5 • Графики, история и пороги реле' --notes-file ../notes.md PZEM-Monitor-0.5.apk PZEM-0.5-source.zip SHA256SUMS
