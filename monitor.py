@@ -2,7 +2,9 @@
 import asyncio
 import logging
 import math
+import re
 import sqlite3
+import struct
 import time
 from contextlib import closing
 from dataclasses import dataclass
@@ -99,6 +101,44 @@ class History:
             )
 
 
+# Title, readout precision, unit. Limits use the same fixed point as P3.
+METRICS = {
+    "current": ("Ток", 3, "А"),
+    "voltage": ("Напряжение", 2, "В"),
+    "temperature": ("Температура", 1, "°C"),
+}
+LIMITS = {"current": ("I", 100000), "voltage": ("V", 26000)}
+REASONS = ("", "превышен ток", "превышено напряжение", "нет данных PZEM", "ошибка памяти ESP")
+STATUS_FRAME = struct.Struct("<2sBBBII")
+
+
+def parse_limit(field, text):
+    _, digits, unit = METRICS[field]
+    _, maximum = LIMITS[field]
+    match = re.fullmatch(r"([0-9]{1,3})(?:[.,]([0-9]{1,%d}))?" % digits, text.strip())
+    if match:
+        value = int(match[1] + (match[2] or "").ljust(digits, "0"))
+        if 0 < value <= maximum:
+            return value
+    raise ValueError(f"От {1 / 10**digits:g} до {maximum / 10**digits:g} {unit}, до {digits} знаков после запятой")
+
+
+def graph_window(rows, field):
+    end = rows[-1].timestamp if rows else time.time()
+    points = []
+    values = []
+    for row in rows:
+        if end - 360 <= row.timestamp <= end:
+            value = getattr(row, field)
+            if value is None or not math.isfinite(value):
+                value = None
+            else:
+                values.append(value)
+            points.append((row.timestamp, value))
+    stats = (max(values), math.fsum(values) / len(values), min(values)) if values else None
+    return end, points, stats
+
+
 class Relay:
     """One instance per connection. Never replay a command after reconnect."""
     def __init__(self, client, rx, update):
@@ -110,6 +150,9 @@ class Relay:
         self.answer = asyncio.Event()
         self.state = None
         self.task = None
+        self.supported = False
+        self.limits = {"current": 0, "voltage": 0}
+        self.blocked = self.trip = 0
 
     def close(self):
         self.active = False
@@ -117,44 +160,82 @@ class Relay:
             self.task.cancel()
 
     def report(self, packet):
-        if self.active:
-            self.state = packet == b"RELAY:ON"
-            self.answer.set()
-            if not self.busy:
-                self.update(self, self.description())
+        if not self.active:
+            return
+        if packet in (b"RELAY:ON", b"RELAY:OFF"):
+            # Older firmware has opposite polarity and no autonomous cutoff.
+            self.supported = False
+            self.state = None
+        elif len(packet) == STATUS_FRAME.size and packet.startswith(b"R4"):
+            _, closed, blocked, trip, ma, cv = STATUS_FRAME.unpack(packet)
+            if (closed > 1 or blocked >= len(REASONS) or trip >= len(REASONS)
+                    or ma > LIMITS["current"][1] or cv > LIMITS["voltage"][1]
+                    or (closed and (blocked or trip))):
+                return
+            self.state = bool(closed)
+            self.supported = True
+            self.blocked, self.trip = blocked, trip
+            self.limits = {"current": ma, "voltage": cv}
+        else:
+            return
+        self.answer.set()
+        if not self.busy:
+            self.update(self, self.description())
 
     def description(self):
-        return "Реле включено" if self.state else "Реле выключено"
+        if not self.supported:
+            return "Для управления обновите ESP32 до 0.4"
+        if self.state:
+            return "Реле замкнуто"
+        reason = self.blocked or self.trip
+        if reason:
+            return "Разомкнуто · " + REASONS[reason]
+        return "Реле разомкнуто"
 
     async def write(self, data):
         timeout = 35 if data == b"STATUS" and self.state is None else 4
         await asyncio.wait_for(self.client.write_gatt_char(self.rx, data, response=True), timeout)
 
-    def request(self, energized=None):
+    def request(self, energized=None, *, limit=None):
         """None reads state. Only a confirmed user action passes a boolean."""
         if not self.active or self.busy or not self.client.is_connected:
             return
-        if energized is True and self.state is not False:
+        if limit is not None:
+            field, value = limit
+            if (not self.supported or energized is not None or field not in LIMITS
+                    or type(value) is not int or not 0 < value <= LIMITS[field][1]):
+                return
+        if energized is not None and not self.supported:
+            return
+        if energized is True and (self.state is not False or self.blocked):
             return
         self.busy = True
-        self.update(self, "Запрос состояния…" if energized is None else "Отправка команды…")
-        self.task = asyncio.create_task(self._request(energized))
+        self.update(self, "Сохранение порога…" if limit else
+                    "Запрос состояния…" if energized is None else "Отправка команды…")
+        self.task = asyncio.create_task(self._request(energized, limit))
 
-    async def _request(self, energized):
+    async def _request(self, energized, limit):
         try:
-            if energized is not None:
+            if limit:
+                field, value = limit
+                await self.write(f"{LIMITS[field][0]}:{value}".encode("ascii"))
+            elif energized is not None:
                 await self.write(b"RELAY_ON" if energized else b"RELAY_OFF")
             self.answer.clear()
             await self.write(b"STATUS")
             await asyncio.wait_for(self.answer.wait(), 4)
             message = self.description()
-            if energized is not None and self.state != energized:
+            if limit and (not self.supported or self.limits[field] != value):
+                message = "Порог не подтверждён · " + message.lower()
+            elif energized is not None and self.state != energized:
                 message = "Не выполнено • " + message.lower()
         except asyncio.TimeoutError:
             self.state = None
+            self.supported = False
             message = "Нет подтверждения от ESP"
         except Exception:
             self.state = None
+            self.supported = False
             logging.exception("Relay request failed")
             message = "Ошибка связи с реле"
         finally:
@@ -169,7 +250,7 @@ async def receive(client, on_reading, status, relay_update):
 
     def notification(_, data):
         packet = bytes(data)
-        if packet in (b"RELAY:ON", b"RELAY:OFF"):
+        if packet.startswith(b"R4") or packet in (b"RELAY:ON", b"RELAY:OFF"):
             if relay:
                 relay.report(packet)
         else:

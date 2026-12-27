@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+import struct
 import tempfile
 import unittest
 from contextlib import closing
@@ -8,13 +9,36 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from monitor import (History, Reading, Relay, SERVICE_UUID, TX_UUID, RX_UUID,
-                     parse_readings, permissions_for, receive)
+                     parse_readings, permissions_for, receive, graph_window, parse_limit)
 
 # Same vector as esp32-pzem-monitor/checks/telemetry.cpp. Includes embedded LF.
 FRAME = bytes.fromhex("5033 70170000 0a5a d20400 c20a00 ccff 40e20100")
 
 
+def status(closed, ma=0, cv=0, blocked=0, trip=0):
+    return struct.pack("<2sBBBII", b"R4", closed, blocked, trip, ma, cv)
+
+
 class ProtocolTests(unittest.TestCase):
+    def test_limits(self):
+        self.assertEqual(parse_limit("current", "1,234"), 1234)
+        self.assertEqual(parse_limit("voltage", " 250.0 "), 25000)
+        for value in ("1e3", "nan", "-1", "0", "999", "1.2345", "1,2.3", ""):
+            with self.assertRaises(ValueError):
+                parse_limit("current", value)
+        with self.assertRaises(ValueError):
+            parse_limit("voltage", "225.999")
+
+    def test_visible_statistics(self):
+        rows = [Reading(t, v, i, None, temp, None) for t, v, i, temp in
+                [(0, 900, 999, 123), (1, 200, 1, -6), (50, 220, 0, None),
+                 (361, 240, 2, -2)]]
+        self.assertEqual(graph_window(rows, "current")[2], (2, 1, 0))
+        self.assertEqual(graph_window(rows, "voltage")[2], (240, 220, 200))
+        self.assertEqual(graph_window(rows, "temperature")[2], (-2, -4, -6))
+        self.assertIsNone(graph_window(rows[2:3], "temperature")[2])
+        self.assertIsNone(graph_window([], "current")[2])
+
     def test_android_permissions(self):
         for sdk in (24, 30):
             self.assertEqual(permissions_for(sdk), ["android.permission.ACCESS_FINE_LOCATION"])
@@ -84,6 +108,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.relay = Relay(self.client, self.rx, lambda r, message: self.events.append(message))
         self.writes = []
         self.state = True
+        self.ma = self.cv = 0
         self.client.write_gatt_char = self.write
 
     async def write(self, char, data, response):
@@ -91,7 +116,11 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(char, self.rx)
         self.writes.append(data)
         if data == b"STATUS":
-            self.relay.report(b"RELAY:ON" if self.state else b"RELAY:OFF")
+            self.relay.report(status(self.state, self.ma, self.cv))
+        elif data.startswith(b"I:"):
+            self.ma = int(data[2:])
+        elif data.startswith(b"V:"):
+            self.cv = int(data[2:])
         else:
             self.state = data == b"RELAY_ON"
 
@@ -110,13 +139,48 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.relay.state)
         self.assertEqual(self.writes, [b"STATUS", b"RELAY_OFF", b"STATUS", b"RELAY_ON", b"STATUS"])
 
-    async def test_no_replay_after_disconnect(self):
+    async def test_limits_read_back_both(self):
+        self.relay.request()
+        await self.relay.task
+        for field, value in (("current", 1234), ("voltage", 25000)):
+            self.relay.request(limit=(field, value))
+            await self.relay.task
+        self.assertEqual(self.writes, [b"STATUS", b"I:1234", b"STATUS", b"V:25000", b"STATUS"])
+        self.assertEqual(self.relay.limits, {"current": 1234, "voltage": 25000})
+        self.assertTrue(self.relay.state)
+        self.relay.report(bytes.fromhex("5234 00 00 01 d2040000 a8610000"))
+        self.assertFalse(self.relay.state)
+        self.assertIn("превышен ток", self.events[-1])
+
+    async def test_reject_unconfirmed_setting(self):
+        self.relay.report(status(False))
+        self.client.write_gatt_char = AsyncMock(side_effect=lambda *a, **k: self.relay.report(status(False)))
+        self.relay.request(limit=("voltage", 23000))
+        await self.relay.task
+        self.assertIn("не подтверждён", self.events[-1])
+        self.assertEqual(self.relay.limits["voltage"], 0)
+
+    async def test_old_firmware_read_only_and_blocked_close(self):
         self.relay.report(b"RELAY:OFF")
+        self.relay.request(True)
+        self.relay.request(False)
+        self.relay.request(limit=("current", 1))
+        self.assertIsNone(self.relay.task)
+        self.relay.report(status(False, blocked=2))
+        self.relay.report(b"R4")
+        self.relay.report(status(1, blocked=2))
+        self.relay.request(True)
+        self.assertIsNone(self.relay.task)
+        self.assertIn("напряжение", self.events[-1])
+
+    async def test_no_replay_after_disconnect(self):
+        self.relay.report(status(False))
         self.relay.close()
         self.relay.request(True)
         self.assertIsNone(self.relay.task)
 
     async def test_missing_ack_does_not_report_success(self):
+        self.relay.report(status(True))
         self.client.write_gatt_char = AsyncMock(side_effect=asyncio.TimeoutError)
         self.relay.request(False)
         await self.relay.task
@@ -124,7 +188,8 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Нет подтверждения", self.events[-1])
 
     async def test_unexpected_state(self):
-        self.client.write_gatt_char = AsyncMock(side_effect=lambda *a, **k: self.relay.report(b"RELAY:ON"))
+        self.relay.report(status(True))
+        self.client.write_gatt_char = AsyncMock(side_effect=lambda *a, **k: self.relay.report(status(True)))
         self.relay.request(False)
         await self.relay.task
         self.assertIn("Не выполнено", self.events[-1])
@@ -139,7 +204,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                 callback(char, bytearray(packet))
         async def write(char, data, response):
             self.assertEqual(data, b"STATUS")
-            self.callback(self.tx, b"RELAY:OFF")
+            self.callback(self.tx, status(False))
         async def display(row):
             rows.append(row)
             await asyncio.sleep(0.01)
@@ -151,7 +216,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                                        lambda _, msg: updates.append(msg)), 1)
         self.client.services.get_service.assert_called_once_with(SERVICE_UUID)
         self.assertEqual([r.power for r in rows], [275.4,275.4])
-        self.assertIn("Реле выключено", updates)
+        self.assertIn("Реле разомкнуто", updates)
         self.client.disconnect.assert_awaited_once()
 
     async def test_restart_disconnects_even_without_data(self):

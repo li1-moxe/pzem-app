@@ -2,7 +2,7 @@
 title = PZEM Monitor
 package.name = pzem
 package.domain = org.patric
-version = 0.3
+version = 0.4
 
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas
