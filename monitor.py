@@ -7,10 +7,11 @@ import sqlite3
 import struct
 import time
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Optional
 
+GRAPH_POINTS = 61  # Both ends of a six-minute interval at 6 s per sample.
 DEVICE_NAME = "ESP32-PZEM"
 SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 TX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
@@ -32,6 +33,7 @@ class Reading:
     temperature: Optional[float]
     energy: Optional[float]
     legacy: bool = False
+    sample_key: Optional[str] = None
 
 
 def parse_readings(data, received=None):
@@ -62,6 +64,56 @@ def parse_readings(data, received=None):
             yield Reading(received, v, i, None, t if t != -127 else None, None, True)
 
 
+class Replay:
+    """H5 anchors device uptime to the phone clock. P5 keeps P3 measurement fields."""
+    HEADER = struct.Struct("<2sQQH")
+
+    def __init__(self):
+        self.boot = None
+        self.pending = None
+        self.last_tick = None
+
+    def feed(self, packet, received):
+        if packet.startswith(b"H5"):
+            if len(packet) != self.HEADER.size:
+                raise ValueError("Повреждён заголовок истории")
+            _, self.boot, self.anchor, self.count = self.HEADER.unpack(packet)
+            if self.count > 64:
+                raise ValueError("Неверный размер истории")
+            self.offset = received - self.anchor / 1000
+            self.last_tick = None
+            self.pending = []
+            return None
+        if packet == b"E5":
+            if self.pending is None or len(self.pending) != self.count:
+                raise ValueError("История получена не полностью")
+            batch, self.pending = self.pending, None
+            return batch
+        if not packet.startswith(b"P5") or len(packet) != 20 or self.boot is None:
+            raise ValueError("Нет синхронизации с ESP32")
+
+        low = int.from_bytes(packet[2:6], "little")
+        if self.pending is not None:
+            # Recover full uptime even if the buffer crosses a millis() rollover.
+            tick = self.anchor - ((self.anchor - low) & 0xffffffff)
+            if tick < 0 or len(self.pending) >= self.count:
+                raise ValueError("Неверная точка истории")
+        else:
+            previous = self.last_tick if self.last_tick is not None else self.anchor
+            tick = previous + ((low - previous) & 0xffffffff)
+            if tick - previous > 11000:
+                raise ValueError("Нарушена последовательность данных")
+        if self.last_tick is not None and tick <= self.last_tick:
+            raise ValueError("Нарушен порядок измерений")
+        self.last_tick = tick
+        row, = parse_readings(b"P3" + bytes(4) + packet[6:], self.offset + tick / 1000)
+        row = replace(row, sample_key=f"{self.boot:016x}-{tick}")
+        if self.pending is None:
+            return [row]
+        self.pending.append(row)
+        return None
+
+
 class History:
     def __init__(self, path):
         self.path = path
@@ -71,34 +123,54 @@ class History:
             db.execute("""CREATE TABLE IF NOT EXISTS readings
                           (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT,
                            voltage REAL, current REAL, power REAL, energy REAL,
-                           temperature REAL, protocol INTEGER)""")
+                           temperature REAL, protocol INTEGER, sample_key TEXT)""")
             columns = {r[1] for r in db.execute("PRAGMA table_info(readings)")}
-            if "temperature" not in columns:
-                db.execute("ALTER TABLE readings ADD COLUMN temperature REAL")
-            if "protocol" not in columns:
-                db.execute("ALTER TABLE readings ADD COLUMN protocol INTEGER")
-            rows = db.execute("""SELECT timestamp,voltage,current,power,temperature,energy,protocol
-                                 FROM readings ORDER BY id DESC LIMIT 60""").fetchall()
+            for name, kind in (("temperature", "REAL"), ("protocol", "INTEGER"), ("sample_key", "TEXT")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE readings ADD COLUMN {name} {kind}")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS sample_ids ON readings(sample_key)")
+            db.execute("CREATE INDEX IF NOT EXISTS sample_time ON readings(timestamp, id)")
+            rows = db.execute("""SELECT timestamp,voltage,current,power,temperature,energy,protocol,sample_key
+                                 FROM readings ORDER BY timestamp DESC,id DESC LIMIT ?""",
+                              (GRAPH_POINTS,)).fetchall()
         history = []
-        for stamp, v, i, p, t, e, protocol in reversed(rows):
+        for stamp, v, i, p, t, e, protocol, key in reversed(rows):
             try:
                 at = datetime.fromisoformat(stamp).timestamp()
             except (TypeError, ValueError, OverflowError, OSError):
                 continue
             # 0.2 incorrectly stored temperature and uptime as power and energy.
             history.append(Reading(at, v, i, p if protocol == 3 else None, t,
-                                   e if protocol == 3 else None, protocol != 3))
+                                   e if protocol == 3 else None, protocol != 3, key))
         return history
 
     def save(self, row):
+        self.save_batch([row])
+
+    def save_batch(self, rows):
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute(
-                """INSERT INTO readings
-                   (timestamp,voltage,current,power,temperature,energy,protocol)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (datetime.fromtimestamp(row.timestamp).isoformat(), row.voltage,
-                 row.current, row.power, row.temperature, row.energy, 1 if row.legacy else 3),
+            db.executemany(
+                """INSERT OR IGNORE INTO readings
+                   (timestamp,voltage,current,power,temperature,energy,protocol,sample_key)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                [(datetime.fromtimestamp(row.timestamp).isoformat(), row.voltage,
+                  row.current, row.power, row.temperature, row.energy, 1 if row.legacy else 3,
+                  row.sample_key) for row in rows],
             )
+
+
+def merge_readings(previous, incoming):
+    # A replay can overlap the local DB and can also fill an older hole.
+    rows = []
+    seen = set()
+    for group in (previous, incoming):
+        for row in group:
+            if row.sample_key is not None:
+                if row.sample_key in seen:
+                    continue
+                seen.add(row.sample_key)
+            rows.append(row)
+    return sorted(rows, key=lambda row: row.timestamp)[-GRAPH_POINTS:]
 
 
 # Title, readout precision, unit. Limits use the same fixed point as P3.
@@ -244,7 +316,8 @@ class Relay:
             self.update(self, message)
 
 
-async def receive(client, on_reading, status, relay_update):
+async def receive(client, on_reading, status, relay_update, on_batch=None):
+    replay = Replay()
     packets = asyncio.Queue()
     relay = None
 
@@ -272,7 +345,7 @@ async def receive(client, on_reading, status, relay_update):
             relay.request()
         else:
             relay_update(None, "Реле недоступно")
-        last_check = time.monotonic()
+        last_packet = last_check = time.monotonic()
         while client.is_connected:
             # Original firmware only reports changes of the physical button on STATUS.
             if relay and not relay.busy and time.monotonic() - last_check >= 12:
@@ -281,6 +354,23 @@ async def receive(client, on_reading, status, relay_update):
             try:
                 packet, received = await asyncio.wait_for(packets.get(), timeout=1)
             except asyncio.TimeoutError:
+                if time.monotonic() - last_packet > (5 if replay.pending is not None else 20):
+                    raise RuntimeError("Прервалась передача замеров")
+                continue
+            last_packet = time.monotonic()
+            if packet.startswith((b"H5", b"P5", b"E5")):
+                rows = replay.feed(packet, received)
+                if rows is None:
+                    if packet.startswith(b"H5"):
+                        status("Восстановление истории…")
+                    continue
+                if packet == b"E5":
+                    if rows and on_batch:
+                        await on_batch(rows)
+                        continue
+                    status("Подключено")
+                for row in rows:
+                    await on_reading(row)
                 continue
             rows = list(parse_readings(packet, received))
             if not rows:
@@ -299,7 +389,17 @@ async def receive(client, on_reading, status, relay_update):
             logging.exception("BLE disconnect failed")
 
 
-async def monitor(find_device, client_factory, history, display, status, relay_update):
+async def monitor(find_device, client_factory, history, display, status, relay_update, display_batch):
+    async def on_batch(rows):
+        try:
+            await asyncio.to_thread(history.save_batch, rows)
+        except sqlite3.Error:
+            logging.exception("Cannot save replay")
+            status("Подключено • ошибка записи в БД")
+        else:
+            status("Подключено")
+        display_batch(rows)
+
     async def on_reading(row):
         try:
             await asyncio.to_thread(history.save, row)
@@ -318,7 +418,7 @@ async def monitor(find_device, client_factory, history, display, status, relay_u
                 status("ESP32 не найден • повтор через 5 с")
             else:
                 status("Подключение к ESP32-PZEM…")
-                await receive(client_factory(device), on_reading, status, relay_update)
+                await receive(client_factory(device), on_reading, status, relay_update, on_batch)
                 status("Связь потеряна • повтор через 5 с")
         except asyncio.TimeoutError:
             status("ESP32 не отвечает • повтор через 5 с")

@@ -20,7 +20,8 @@ from kivy.uix.widget import Widget
 from kivy.uix.textinput import TextInput
 from kivy.utils import get_color_from_hex as rgb, platform
 
-from monitor import History, METRICS, graph_window, monitor, parse_limit, permissions_for
+from monitor import (GRAPH_POINTS, History, METRICS, graph_window, merge_readings,
+                     monitor, parse_limit, permissions_for)
 
 BG = rgb("#0c131e")
 PANEL = rgb("#152131")
@@ -132,7 +133,7 @@ class MainLayout(BoxLayout):
     def __init__(self, app):
         super().__init__(orientation="vertical", padding=dp(14), spacing=dp(7),
                          size_hint_y=None)
-        self.rows = deque(maxlen=60)
+        self.rows = deque(maxlen=GRAPH_POINTS)
         self.relay = None
         self.dialog = None
         top = BoxLayout(size_hint_y=None, height=dp(40))
@@ -289,13 +290,12 @@ class MainLayout(BoxLayout):
         popup.open()
 
     def restore(self, rows):
-        self.rows.extend(rows)
+        self.rows = deque(merge_readings(self.rows, rows), maxlen=GRAPH_POINTS)
         if self.rows:
             self.refresh()
 
     def display(self, row):
-        self.rows.append(row)
-        self.refresh()
+        self.restore([row])
 
     def refresh(self):
         row = self.rows[-1] if self.rows else None
@@ -325,6 +325,7 @@ async def find_desktop_device(name):
 class PZEMApp(App):
     ble_task = None
     closing = False
+    paused = False
 
     def build(self):
         Window.clearcolor = BG
@@ -346,6 +347,20 @@ class PZEMApp(App):
     def on_start(self):
         self.restart()
 
+    def on_pause(self):
+        # Android can freeze BLE callbacks or kill the process while away.
+        self.paused = True
+        if self.ble_task and not self.ble_task.done():
+            self.ble_task.cancel()
+        self.layout.relay_update(None, "Нет связи с реле")
+        return True
+
+    def on_resume(self):
+        self.paused = False
+        self.layout.button.disabled = True
+        Clock.unschedule(self.wait_for_stop)
+        Clock.schedule_once(self.wait_for_stop, 0)
+
     def set_status(self, text):
         self.layout.status.text = text
 
@@ -357,7 +372,7 @@ class PZEMApp(App):
         self.wait_for_stop()
 
     def wait_for_stop(self, *_):
-        if self.closing:
+        if self.closing or self.paused:
             return
         if self.ble_task and not self.ble_task.done():
             Clock.schedule_once(self.wait_for_stop, 0.1)
@@ -383,13 +398,14 @@ class PZEMApp(App):
         Clock.schedule_once(lambda _: self.start_ble(granted))
 
     def start_ble(self, granted=True):
-        if self.closing:
+        if self.closing or self.paused:
             return
         self.layout.button.disabled = False
         if not granted:
             self.set_status("Нет разрешения на поиск. Дайте доступ в настройках и повторите.")
             return
-        self.ble_task = asyncio.create_task(self.run_ble())
+        if self.ble_task is None or self.ble_task.done():
+            self.ble_task = asyncio.create_task(self.run_ble())
 
     async def run_ble(self):
         # Pyjnius must create its Java proxies on the Kivy application thread.
@@ -400,7 +416,8 @@ class PZEMApp(App):
             else:
                 find_device = find_desktop_device
             await monitor(find_device, BleakClient, self.history,
-                          self.layout.display, self.set_status, self.layout.relay_update)
+                          self.layout.display, self.set_status, self.layout.relay_update,
+                          self.layout.restore)
         except Exception as exc:
             logging.exception("Cannot initialize BLE")
             self.set_status(f"Ошибка запуска BLE: {str(exc)[:100]}")

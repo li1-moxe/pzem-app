@@ -79,8 +79,8 @@ class ProtocolTests(unittest.TestCase):
                 row, = parse_readings(FRAME, 1000 + k*6)
                 history.save(row)
             rows = history.load()
-            self.assertEqual(len(rows), 60)
-            self.assertEqual(rows[0].timestamp, 1012)
+            self.assertEqual(len(rows), 61)
+            self.assertEqual(rows[0].timestamp, 1006)
             self.assertEqual(rows[-1], row)
 
     def test_update_preserves_v02_data_without_displaying_invalid_columns(self):
