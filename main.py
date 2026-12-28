@@ -169,6 +169,9 @@ class MainLayout(BoxLayout):
         self.relay_status = label("Нет связи с реле", 13, MUTED, "center",
                                   size_hint_y=None, height=dp(22))
         self.add_widget(self.relay_status)
+        self.reset_button = button("Сброс аварии", ORANGE, color=BG,
+                                   size_hint_y=None, height=dp(44))
+        self.reset_button.bind(on_release=self.reset_trip)
         controls = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
         self.open_button = button("Разомкнуть", ORANGE, color=BG)
         self.close_button = button("Замкнуть", TEAL, color=BG)
@@ -185,12 +188,23 @@ class MainLayout(BoxLayout):
         self.relay_status.text = message
         self.update_limit()
         disabled = relay is None or relay.busy or not relay.supported
+        fault = relay and relay.supported and relay.state is False and (relay.trip or relay.blocked)
+        self.reset_button.disabled = disabled or not fault
+        if fault and self.reset_button.parent is None:
+            self.add_widget(self.reset_button, index=1)
+        elif not fault and self.reset_button.parent is self:
+            self.remove_widget(self.reset_button)
         self.open_button.disabled = disabled or relay.state is False
-        self.close_button.disabled = disabled or relay.state is not False or bool(relay.blocked)
+        self.close_button.disabled = disabled or relay.state is not False or bool(relay.blocked or relay.trip)
         self.open_button.background_color = PANEL if self.open_button.disabled else ORANGE
         self.close_button.background_color = PANEL if self.close_button.disabled else TEAL
-        if self.dialog and (not relay or not relay.supported or relay.state != self.dialog_state):
+        if self.dialog and (not relay or not relay.supported or relay.state != self.dialog_state
+                            or (self.dialog_action == "close" and self.close_button.disabled)):
             self.dialog.dismiss()
+
+    def reset_trip(self, *_):
+        if self.relay and not self.dialog and not self.reset_button.disabled:
+            self.relay.request(reset=True)
 
     def switch_metric(self, *_):
         self.metric = "voltage" if self.metric == "current" else "current"
@@ -235,6 +249,7 @@ class MainLayout(BoxLayout):
         popup = Popup(title=f"{title}, {unit}", content=body, size_hint=(0.94, None),
                       height=dp(320), separator_color=TEAL, background_color=PANEL)
         self.dialog_state = relay.state
+        self.dialog_action = "limit"
         self.dialog = popup
 
         def submit(*_):
@@ -264,6 +279,7 @@ class MainLayout(BoxLayout):
         if not relay or not relay.active or relay.busy or self.dialog:
             return
         self.dialog_state = relay.state
+        self.dialog_action = "close" if energized else "open"
         action = "Замкнуть" if energized else "Разомкнуть"
         prompt = ("На нагрузку может поступить питание. Убедитесь, что включение безопасно."
                   if energized else "ESP32 подаст команду размыкания реле.")

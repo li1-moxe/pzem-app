@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [main, pzem-0.5]
+    branches: [main, pzem-0.5, pzem-0.6]
   workflow_dispatch:
 
 permissions:
@@ -39,10 +39,10 @@ jobs:
           source .venv/bin/activate
           bash scripts/build-apk.sh
           mkdir -p packages
-          mv bin/*.apk packages/PZEM-Monitor-0.5.apk
-          bash scripts/verify-apk.sh packages/PZEM-Monitor-0.5.apk
+          mv bin/*.apk packages/PZEM-Monitor-0.6.apk
+          bash scripts/verify-apk.sh packages/PZEM-Monitor-0.6.apk
       - uses: actions/upload-artifact@v4
         with:
           name: pzem-apk
-          path: packages/PZEM-Monitor-0.5.apk
+          path: packages/PZEM-Monitor-0.6.apk
           if-no-files-found: error

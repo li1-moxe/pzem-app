@@ -220,6 +220,8 @@ class Relay:
         self.active = True
         self.busy = False
         self.answer = asyncio.Event()
+        self.reset_answer = asyncio.Event()
+        self.reset_pending = False
         self.state = None
         self.task = None
         self.supported = False
@@ -234,11 +236,14 @@ class Relay:
     def report(self, packet):
         if not self.active:
             return
+        is_reset = packet.startswith(b"A6")
+        if is_reset and not self.reset_pending:
+            return
         if packet in (b"RELAY:ON", b"RELAY:OFF"):
             # Older firmware has opposite polarity and no autonomous cutoff.
             self.supported = False
             self.state = None
-        elif len(packet) == STATUS_FRAME.size and packet.startswith(b"R4"):
+        elif len(packet) == STATUS_FRAME.size and packet.startswith((b"R4", b"A6")):
             _, closed, blocked, trip, ma, cv = STATUS_FRAME.unpack(packet)
             if (closed > 1 or blocked >= len(REASONS) or trip >= len(REASONS)
                     or ma > LIMITS["current"][1] or cv > LIMITS["voltage"][1]
@@ -250,7 +255,10 @@ class Relay:
             self.limits = {"current": ma, "voltage": cv}
         else:
             return
-        self.answer.set()
+        if is_reset:
+            self.reset_answer.set()
+        else:
+            self.answer.set()
         if not self.busy:
             self.update(self, self.description())
 
@@ -259,18 +267,22 @@ class Relay:
             return "Для управления обновите ESP32 до 0.4"
         if self.state:
             return "Реле замкнуто"
-        reason = self.blocked or self.trip
-        if reason:
-            return "Разомкнуто · " + REASONS[reason]
+        if self.blocked:
+            return "Разомкнуто · " + REASONS[self.blocked]
+        if self.trip:
+            return "Причина отключения · " + REASONS[self.trip]
         return "Реле разомкнуто"
 
     async def write(self, data):
         timeout = 35 if data == b"STATUS" and self.state is None else 4
         await asyncio.wait_for(self.client.write_gatt_char(self.rx, data, response=True), timeout)
 
-    def request(self, energized=None, *, limit=None):
+    def request(self, energized=None, *, limit=None, reset=False):
         """None reads state. Only a confirmed user action passes a boolean."""
         if not self.active or self.busy or not self.client.is_connected:
+            return
+        if reset and (energized is not None or limit is not None or not self.supported
+                      or self.state is not False or not (self.trip or self.blocked)):
             return
         if limit is not None:
             field, value = limit
@@ -279,32 +291,37 @@ class Relay:
                 return
         if energized is not None and not self.supported:
             return
-        if energized is True and (self.state is not False or self.blocked):
+        if energized is True and (self.state is not False or self.blocked or self.trip):
             return
         self.busy = True
-        self.update(self, "Сохранение порога…" if limit else
+        self.update(self, "Проверка аварии…" if reset else "Сохранение порога…" if limit else
                     "Запрос состояния…" if energized is None else "Отправка команды…")
-        self.task = asyncio.create_task(self._request(energized, limit))
+        self.task = asyncio.create_task(self._request(energized, limit, reset))
 
-    async def _request(self, energized, limit):
+    async def _reset_trip(self):
+        # R4 may arrive spontaneously. Only the dedicated A6 reply confirms a reset.
+        self.reset_answer.clear()
+        self.reset_pending = True
         try:
-            if limit:
-                field, value = limit
-                await self.write(f"{LIMITS[field][0]}:{value}".encode("ascii"))
-            elif energized is not None:
-                await self.write(b"RELAY_ON" if energized else b"RELAY_OFF")
-            self.answer.clear()
-            await self.write(b"STATUS")
-            await asyncio.wait_for(self.answer.wait(), 4)
-            message = self.description()
-            if limit and (not self.supported or self.limits[field] != value):
-                message = "Порог не подтверждён · " + message.lower()
-            elif energized is not None and self.state != energized:
-                message = "Не выполнено • " + message.lower()
+            await self.write(b"RESET_TRIP")
+            await asyncio.wait_for(self.reset_answer.wait(), 4)
+        finally:
+            self.reset_pending = False
+        if self.state is not False or not self.supported:
+            return self.description()
+        if self.blocked:
+            return "Сброс отклонён · " + REASONS[self.blocked]
+        if self.trip:
+            return "Авария сохраняется · " + REASONS[self.trip]
+        return "Авария сброшена · реле разомкнуто"
+
+    async def _request(self, energized, limit, reset=False):
+        try:
+            message = await self._reset_trip() if reset else await self._send_command(energized, limit)
         except asyncio.TimeoutError:
             self.state = None
             self.supported = False
-            message = "Нет подтверждения от ESP"
+            message = "Нет ответа на сброс · нужна ESP32 0.6" if reset else "Нет подтверждения от ESP"
         except Exception:
             self.state = None
             self.supported = False
@@ -315,6 +332,22 @@ class Relay:
         if self.active:
             self.update(self, message)
 
+    async def _send_command(self, energized, limit):
+        if limit:
+            field, value = limit
+            await self.write(f"{LIMITS[field][0]}:{value}".encode("ascii"))
+        elif energized is not None:
+            await self.write(b"RELAY_ON" if energized else b"RELAY_OFF")
+        self.answer.clear()
+        await self.write(b"STATUS")
+        await asyncio.wait_for(self.answer.wait(), 4)
+        message = self.description()
+        if limit and (not self.supported or self.limits[field] != value):
+            message = "Порог не подтверждён · " + message.lower()
+        elif energized is not None and self.state != energized:
+            message = "Не выполнено • " + message.lower()
+        return message
+
 
 async def receive(client, on_reading, status, relay_update, on_batch=None):
     replay = Replay()
@@ -323,7 +356,7 @@ async def receive(client, on_reading, status, relay_update, on_batch=None):
 
     def notification(_, data):
         packet = bytes(data)
-        if packet.startswith(b"R4") or packet in (b"RELAY:ON", b"RELAY:OFF"):
+        if packet.startswith((b"R4", b"A6")) or packet in (b"RELAY:ON", b"RELAY:OFF"):
             if relay:
                 relay.report(packet)
         else:
